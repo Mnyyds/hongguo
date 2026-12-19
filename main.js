@@ -6,6 +6,9 @@ const appUserAgent = "com.phoenix.read/74532 (Linux; U; Android 16; zh_CN; 25053
 const webUserAgent = "Mozilla/5.0 (iPhone; CPU iPhone OS 18_7 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/26.6 Mobile/15E148 Safari/604.1";
 const deviceRegisterUrl = "https://log.snssdk.com/service/2/device_register/";
 const mediaReferer = "https://novel.snssdk.com/";
+const mediaProbeTimeoutMs = 1200;
+const mediaProbeBudgetMs = 3000;
+const mediaProbeLimit = 3;
 const responseLimit = 20 * 1024 * 1024;
 const cencScheme = "hongguo-cenc://";
 const audioScheme = "hongguo-audio://";
@@ -36,6 +39,9 @@ const suggestionLimit = 10;
 const seasonLimit = 200;
 const searchSeasonQueries = 32;
 const seriesSeasonLimit = 60;
+const coverSeasonTimeoutMs = 1500;
+const coverSeasonCacheMs = 6 * 60 * minuteMs;
+const coverSeasonRetryMs = 2 * minuteMs;
 const tagPageSize = 12;
 const cellPageSize = 6;
 const audioSearchSize = 10;
@@ -1880,12 +1886,15 @@ function dramaFromRow(value, category) {
   if (genre === "" && tags.length > 0) {
     genre = tags[0];
   }
-  return {
+  const drama = {
     id: host.dramaId(sourceId), source: host.source, sourceId, title, name: title, desc: intro, intro,
     cover, coverUrl: cover, categoryName: firstNonEmpty(genre, category), channelName: "红果", remark,
     totalEpisode: count, episodeCount: count, tags, releaseStatus, score: mapString(row, "score"),
     views: mapString(row, "series_play_cnt", "play_cnt"), heat: heat(row), onlineDate: onlineDate(row, Date.now()),
   };
+  const album = isRecord(row.album_info) ? row.album_info : value.album_info;
+  if (isRecord(album)) rememberCoverSeasons(sourceId, album);
+  return coverSeasonBadge(drama);
 }
 
 function valueEmpty(value) {
@@ -2388,7 +2397,7 @@ function resolveVideoMedia(task) {
   host.log("hongguo.playback.start " + JSON.stringify({ seriesId, videoId }));
   let nativeError;
   try {
-    return sdkAppMedia(videoId);
+    return prepareVideoMedia(sdkAppMedia(videoId));
   } catch (error) {
     nativeError = error;
   }
@@ -2598,7 +2607,7 @@ function selectAppMedia(model) {
     throw new Error("红果 App 媒体密钥不可用: " + message(keyError));
   }
   if (addressError !== null) throw new Error("红果 App 媒体地址不可用: " + message(addressError));
-  const noMedia = (detail) => failure("红果 App 未返回兼容的媒体：" + detail, { noCompatibleMedia: true });
+  const noMedia = (detail, extra) => failure("红果 App 未返回兼容的媒体：" + detail, Object.assign({ noCompatibleMedia: true }, extra));
   if (variants.length === 0) {
     throw noMedia("没有返回任何线路");
   }
@@ -2606,9 +2615,76 @@ function selectAppMedia(model) {
     throw noMedia("返回的线路都没有播放地址");
   }
   if (unaddressed === 0) {
-    throw noMedia("已跳过不支持的编码");
+    throw noMedia("已跳过不支持的编码", { unsupportedCodec: true });
   }
-  throw noMedia("已跳过不支持的编码，其余线路没有播放地址");
+  throw noMedia("已跳过不支持的编码，其余线路没有播放地址", { unsupportedCodec: true });
+}
+
+function prepareVideoMedia(media) {
+  const seen = new Set();
+  let candidates = [];
+  for (const candidate of [media].concat(media.variants || [])) {
+    if (!candidate.url || seen.has(candidate.url)) continue;
+    seen.add(candidate.url);
+    const option = Object.assign({}, candidate);
+    delete option.variants;
+    candidates.push(option);
+  }
+  candidates = stableSort(candidates, (left, right) => (left.quality || 0) > (right.quality || 0));
+  const deadline = Date.now() + mediaProbeBudgetMs;
+  const rejected = new Set();
+  const statuses = new Set();
+  let attempts = 0;
+  for (const candidate of candidates) {
+    if (attempts >= mediaProbeLimit || remainingMs(deadline) <= 0) break;
+    const address = parseAddress(candidate.url);
+    if (address === null || address.scheme !== "https" || address.userInfo
+        || address.port && address.port !== "443"
+        || ![".qznovelvod.com", ".fqnovelvod.com", ".douyinvod.com"].some(suffix => address.hostname.endsWith(suffix))) continue;
+    attempts++;
+    const started = Date.now();
+    let status = 0;
+    let result = "unverified";
+    try {
+      const response = host.fetch({
+        method: "GET", url: candidate.url, timeoutMs: Math.min(mediaProbeTimeoutMs, remainingMs(deadline)),
+        limit: 64 * 1024, anyStatus: true,
+        headers: { Range: "bytes=0-1023", "User-Agent": webUserAgent, Referer: candidate.referer || mediaReferer,
+          Origin: mediaReferer.slice(0, -1), Accept: "*/*", "Accept-Language": "zh-CN,zh;q=0.9",
+          "Sec-Fetch-Mode": "cors", "Sec-Fetch-Dest": "empty" },
+      });
+      status = response.status;
+      if (status === 200 || status === 206) {
+        const prefix = response.body.slice(0, 64);
+        if (prefix.slice(4, 8) === "ftyp" || prefix.trimStart().startsWith("#EXTM3U")) result = "ready";
+        else if (/^\s*(?:<!doctype\s+html|<html|\{)/i.test(prefix)) result = "rejected";
+      } else if ([401, 403, 404, 410, 429, 451].includes(status) || status >= 500) {
+        result = "rejected";
+        statuses.add(status);
+      }
+    } catch (error) {
+      if (error.backoff) result = "backoff";
+    }
+    host.log("hongguo.media.probe " + JSON.stringify({ host: address.hostname, status, result,
+      durationMs: Date.now() - started, quality: candidate.quality || 0 }));
+    if (result === "ready") {
+      let variants = candidates.filter(option => !rejected.has(option.url)
+        && (option.quality || 0) <= (candidate.quality || 0));
+      variants = stableSort(variants, (left, right) => {
+        if ((left.quality || 0) !== (right.quality || 0)) return (left.quality || 0) > (right.quality || 0);
+        const leftAddress = parseAddress(left.url);
+        const rightAddress = parseAddress(right.url);
+        return leftAddress !== null && leftAddress.hostname === address.hostname
+          && (rightAddress === null || rightAddress.hostname !== address.hostname);
+      });
+      return Object.assign({}, candidate, { variants: [candidate].concat(variants.filter(option => option !== candidate)) });
+    }
+    if (result === "rejected" || result === "backoff") rejected.add(candidate.url);
+  }
+  const variants = candidates.filter(candidate => !rejected.has(candidate.url));
+  if (variants.length > 0) return Object.assign({}, variants[0], { variants });
+  const detail = statuses.size > 0 ? "（HTTP " + Array.from(statuses).join("/") + "）" : "";
+  throw failure("红果视频地址暂时无法读取" + detail + "，请重试以获取新地址", { directMessage: true });
 }
 
 function webMedia(seriesId, videoId) {
@@ -3116,6 +3192,101 @@ function seasonPackBody(ids, fields) {
   return '{"book_pack_channel":"inner_feed_detail","req_ids":[' + ids.join(",") + '],"req_fields":' + JSON.stringify(fields) + "}";
 }
 
+function rememberCoverSeasons(sourceId, album) {
+  const rawIds = anyList(album.album_series_ids);
+  const ids = [];
+  for (const value of rawIds) {
+    const id = typeof value === "number" && Number.isSafeInteger(value) ? String(value) : value;
+    if (!numericId(id) || ids.includes(id)) return null;
+    ids.push(id);
+  }
+  if (ids.length > seriesSeasonLimit) return null;
+  if (ids.length === 0) {
+    if (mapString(album, "album_id") !== "0" || mapString(album, "album_serial_count") !== "0"
+        || mapString(album, "series_in_album_order") !== "0") return null;
+    const info = { noAlbum: true };
+    cacheWrite("cover-seasons:" + sourceId, info, coverSeasonCacheMs);
+    return info;
+  }
+  if (!ids.includes(sourceId)) return null;
+  const count = parseInteger(mapString(album, "album_serial_count"));
+  const order = parseInteger(mapString(album, "series_in_album_order"));
+  const complete = count === ids.length;
+  for (const [index, id] of ids.entries()) {
+    const number = id === sourceId && order > 0 && order <= seasonLimit ? order : index + 1;
+    cacheWrite("cover-seasons:" + id, { number, count: ids.length, complete }, coverSeasonCacheMs);
+  }
+  return cacheRead("cover-seasons:" + sourceId);
+}
+
+function coverSeasonBadge(drama) {
+  if (!numericId(drama.sourceId) || drama.source && drama.source !== host.source) return drama;
+  const info = cacheRead("cover-seasons:" + drama.sourceId);
+  const parsed = parseSeason(displayTitle(drama));
+  const unit = parsed ? parsed.unit : "季";
+  const number = parsed && parsed.number || info && info.number || 0;
+  const labels = number > 0 ? ["第" + number + unit] : [];
+  if (info && info.count > 0) {
+    labels.push((info.complete && number <= info.count ? "共" : "已收录") + info.count + unit);
+  } else if (labels.length === 0) {
+    labels.push(info && info.noAlbum ? "未分季" : "季数待确认");
+  }
+  const previous = typeof drama.badge === "string" ? drama.badge.split("\n") : [];
+  while (previous.length > 0
+      && /^(?:第[0-9]+[季部]|共[0-9]+[季部]|已收录[0-9]+[季部]|未分季|季数待确认)(?:\s*·[^\n]*)?$/.test(previous[0].trim())) {
+    previous.shift();
+  }
+  let original = previous.join("\n");
+  if (!original) {
+    const count = parseInteger(mapString(drama, "totalEpisode", "episodeCount", "episodes"));
+    original = count > 0 ? "共 " + count + " 集" : mapString(drama, "remark");
+  }
+  return Object.assign({}, drama, { badge: labels.concat(original ? [original] : []).join("\n") });
+}
+
+function enrichCoverSeasons(dramas) {
+  const pending = [];
+  for (const drama of dramas) {
+    if (numericId(drama.sourceId) && (!drama.source || drama.source === host.source)
+        && cacheRead("cover-seasons:" + drama.sourceId) === null && !pending.includes(drama.sourceId)) {
+      pending.push(drama.sourceId);
+    }
+  }
+  const deadline = Date.now() + coverSeasonTimeoutMs;
+  for (let offset = 0; offset < pending.length && remainingMs(deadline) > 0; offset += seriesSeasonLimit) {
+    const ids = pending.slice(offset, offset + seriesSeasonLimit);
+    let data;
+    try {
+      const result = appRequest("POST", paths.seriesPack, null, seasonPackBody(ids, [
+        "series_id", "album_id", "album_serial_count", "series_in_album_order", "album_series_ids",
+      ]), { deadline });
+      data = nested(result, "data");
+    } catch (error) {
+      for (const id of ids) cacheWrite("cover-seasons:" + id, { unknown: true }, coverSeasonRetryMs);
+      host.log("hongguo.cover.seasons.unavailable " + JSON.stringify({ count: ids.length }));
+      break;
+    }
+    for (const id of ids) {
+      const row = nested(data, id);
+      const returnedId = mapString(nested(row, "base_info"), "series_id", "series_id_str");
+      if (returnedId === id && isRecord(row.album_info) && rememberCoverSeasons(id, row.album_info)) continue;
+      if (cacheRead("cover-seasons:" + id) === null) cacheWrite("cover-seasons:" + id, { unknown: true }, coverSeasonRetryMs);
+    }
+  }
+  return dramas.map(coverSeasonBadge);
+}
+
+function coverSeasonPage(page) {
+  return Object.assign({}, page, { items: enrichCoverSeasons(page.items) });
+}
+
+function coverSeasonDetail(sourceId) {
+  const result = detail(sourceId);
+  const id = sourceId.startsWith(legacySeriesPrefix) ? sourceId.slice(legacySeriesPrefix.length) : sourceId;
+  const drama = Object.assign({ sourceId: id }, result.drama);
+  return Object.assign({}, result, { drama: enrichCoverSeasons([drama])[0] });
+}
+
 function seasonDrama(sourceId, deadline) {
   let entry;
   try {
@@ -3174,7 +3345,9 @@ function seasons(sourceId) {
     "album_id", "album_title", "album_serial_count", "series_in_album_order", "album_series_ids",
   ]), { deadline });
   const ids = [];
-  for (const value of anyList(nested(result, "data", sourceId, "album_info").album_series_ids)) {
+  const album = nested(result, "data", sourceId, "album_info");
+  rememberCoverSeasons(sourceId, album);
+  for (const value of anyList(album.album_series_ids)) {
     const id = typeof value === "number" && Number.isInteger(value) ? String(value) : value;
     if (numericId(id)) {
       ids.push(id);
@@ -4620,7 +4793,9 @@ function sdkBinaryBody(bytes) {
   return raw;
 }
 
-function sdkMP4FallbackUrl(value) {
+function sdkMP4FallbackUrl(value, options) {
+  const codecType = options && options.codecType !== undefined ? String(options.codecType) : "";
+  const dropEncodeTag = !!(options && options.dropEncodeTag);
   const fragment = value.indexOf("#");
   if (fragment >= 0) value = value.slice(0, fragment);
   const queryAt = value.indexOf("?");
@@ -4628,47 +4803,44 @@ function sdkMP4FallbackUrl(value) {
   const parts = queryAt >= 0 ? value.slice(queryAt + 1).split("&") : [];
   const query = [];
   let formatted = false;
+  let coded = false;
   for (const part of parts) {
     if (part === "") continue;
     const equals = part.indexOf("=");
-    const key = decodeURIComponent(equals >= 0 ? part.slice(0, equals) : part);
-    // force_fids belongs to the original DASH model. Retaining it while
-    // requesting MP4 can select a source MOV instead of playable renditions.
+    const rawKey = equals >= 0 ? part.slice(0, equals) : part;
+    let key = rawKey;
+    try { key = decodeURIComponent(rawKey); } catch (error) {}
+    // force_fids belongs to the original model. Retaining it while requesting
+    // MP4 or a compatible codec can select a broken source MOV or keep the
+    // original unsupported bytevc2 rendition.
     if (key === "force_fids") continue;
+    if (dropEncodeTag && key === "encode_user_tag") continue;
     if (key === "format_type") {
       if (!formatted) query.push("format_type=mp4");
       formatted = true;
+    } else if (codecType !== "" && key === "codec_type") {
+      if (!coded) query.push("codec_type=" + codecType);
+      coded = true;
     } else {
       query.push(part);
     }
   }
   if (!formatted) query.push("format_type=mp4");
+  if (codecType !== "" && !coded) query.push("codec_type=" + codecType);
   return base + "?" + query.join("&");
 }
 
-function sdkFallbackMedia(model, deadline) {
-  let fallback = model.fallback_api;
-  if (typeof fallback === "string") {
-    try { fallback = parseJson(fallback); } catch (error) {}
-  }
-  if (isRecord(fallback)) fallback = mapString(fallback, "fallback_api");
-  if (Array.isArray(fallback)) fallback = fallback[0];
-  if (typeof fallback !== "string" || fallback.length > 8192) throw new Error("红果未提供备用播放入口");
-  const address = host.parseUrl(fallback);
-  if (address.scheme !== "https" || address.hostname !== "vas-lf-x.snssdk.com"
-      || address.userInfo || address.port && address.port !== "443" || !address.path.startsWith("/video/fplay/")) {
-    throw new Error("红果备用播放入口不受支持");
-  }
-  // Long-form models may offer DASH-only tracks. Ask the same episode's
-  // supplied playback endpoint for a muxed MP4 supported by existing cores.
-  fallback = sdkMP4FallbackUrl(fallback);
+function sdkFallbackMediaOnce(model, fallback, address, deadline, options) {
+  const url = sdkMP4FallbackUrl(fallback, options);
   const timeout = deadline ? Math.min(3500, remainingMs(deadline)) : appRequestTimeoutMs;
   if (timeout <= 0) throw new Error("红果备用播放入口请求超时");
   const response = host.fetch({
-    method: "GET", url: fallback, timeoutMs: timeout, limit: responseLimit, anyStatus: true,
+    method: "GET", url, timeoutMs: timeout, limit: responseLimit, anyStatus: true,
     headers: { "User-Agent": appUserAgent, Accept: "application/json" },
   });
-  host.log("hongguo.sdk.fallback " + JSON.stringify({ host: address.hostname, status: response.status, bodyLength: response.body.length }));
+  const logFields = { host: address.hostname, status: response.status, bodyLength: response.body.length };
+  if (options && options.codecType !== undefined) logFields.codecType = String(options.codecType);
+  host.log("hongguo.sdk.fallback " + JSON.stringify(logFields));
   if (response.status !== 200) throw failure("红果备用播放入口 HTTP " + response.status, {
     sdkRouteNoRetry: [401, 403, 429, 451].includes(response.status),
   });
@@ -4687,6 +4859,40 @@ function sdkFallbackMedia(model, deadline) {
     throw new Error("红果备用片源编号或完整时长不匹配");
   }
   return selectAppMedia(info);
+}
+
+function sdkFallbackMedia(model, deadline, options) {
+  let fallback = model.fallback_api;
+  if (typeof fallback === "string") {
+    try { fallback = parseJson(fallback); } catch (error) {}
+  }
+  if (isRecord(fallback)) fallback = mapString(fallback, "fallback_api");
+  if (Array.isArray(fallback)) fallback = fallback[0];
+  if (typeof fallback !== "string" || fallback.length > 8192) throw new Error("红果未提供备用播放入口");
+  const address = host.parseUrl(fallback);
+  if (address.scheme !== "https" || address.hostname !== "vas-lf-x.snssdk.com"
+      || address.userInfo || address.port && address.port !== "443" || !address.path.startsWith("/video/fplay/")) {
+    throw new Error("红果备用播放入口不受支持");
+  }
+  // Long-form models may offer DASH-only tracks, and some devices receive
+  // bytevc2-only models. Ask the same episode's supplied playback endpoint for
+  // a muxed MP4 with a codec supported by existing cores (H.265 first to keep
+  // 1080p, then H.264 without encode_user_tag as a universal fallback).
+  const compatibleOnly = !!(options && options.compatibleCodec);
+  const attempts = compatibleOnly
+    ? [{ codecType: "1" }, { codecType: "0", dropEncodeTag: true }]
+    : [null, { codecType: "1" }, { codecType: "0", dropEncodeTag: true }];
+  let lastError = null;
+  for (let index = 0; index < attempts.length; index++) {
+    try {
+      return sdkFallbackMediaOnce(model, fallback, address, deadline, attempts[index]);
+    } catch (error) {
+      lastError = error;
+      const retryable = compatibleOnly ? error && error.noCompatibleMedia : error && error.unsupportedCodec;
+      if (!retryable || index === attempts.length - 1) throw error;
+    }
+  }
+  throw lastError;
 }
 
 function sdkPlaybackPayload(videoId, route) {
@@ -4764,7 +4970,14 @@ function sdkRequest(session, profile, sdk, payload, route, deadline) {
   if (isRecord(model.dynamic_video) && (!model.video_list || Object.keys(model.video_list).length === 0)) {
     return sdkFallbackMedia(model, deadline);
   }
-  return selectAppMedia(model);
+  try {
+    return selectAppMedia(model);
+  } catch (error) {
+    if (error && error.unsupportedCodec && model.fallback_api) {
+      return sdkFallbackMedia(model, deadline, { compatibleCodec: true });
+    }
+    throw error;
+  }
 }
 
 function sdkPlaybackMedia(session, profile, videoId) {
@@ -4876,17 +5089,17 @@ function sdkNativeAppMedia(videoId) {
 module.exports = {
   categories,
   validCategory,
-  catalogPage,
-  search,
-  detail,
+  catalogPage: (page, category) => coverSeasonPage(catalogPage(page, category)),
+  search: (page, query) => coverSeasonPage(search(page, query)),
+  detail: coverSeasonDetail,
   resolveMedia,
   suggestions,
   validRecommendation,
-  recommendations,
+  recommendations: (genre, cursor, seen) => coverSeasonPage(recommendations(genre, cursor, seen)),
   danmakuIds,
   danmaku,
   devices,
-  rankingPage,
+  rankingPage: (boardId, page) => coverSeasonPage(rankingPage(boardId, page)),
   seasons,
   coverAddress: coverAddressFor,
   needsExtraMetadata,
