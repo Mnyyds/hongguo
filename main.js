@@ -26,6 +26,7 @@ const defaultMaxPages = 50;
 const deviceRotations = 3;
 const registerPauseMs = 10 * minuteMs;
 const appRequestTimeoutMs = 20 * secondMs;
+const playerLaneTimeoutMs = 8 * secondMs;
 const searchTimeoutMs = 40 * secondMs;
 const searchPageTimeoutMs = 12 * secondMs;
 const searchSeasonTimeoutMs = 25 * secondMs;
@@ -1475,13 +1476,14 @@ function appQuery(deviceId, installId) {
 }
 
 function registerDevice() {
+  const cdid = uuidLike();
   const header = {
     display_name: "红果免费短剧", aid: 8662, app_version: "7.4.5.32", version_code: 74532,
     manifest_version_code: 74532, update_version_code: 74532, channel: "update_64", package: "com.phoenix.read",
     app_language: "zh", os: "Android", os_version: "16", os_api: 36, device_model: "25053RT47C",
     device_brand: "Redmi", device_manufacturer: "Xiaomi", cpu_abi: "arm64-v8a", density_dpi: 520,
     display_density: "xxhdpi", resolution: "2772x1280", language: "zh", timezone: 8, access: "wifi",
-    openudid: randomHex(8), clientudid: uuidLike(), cdid: uuidLike(),
+    openudid: randomHex(8), clientudid: uuidLike(), cdid,
     region: "CN", tz_name: "Asia/Shanghai", tz_offset: 28800, sim_region: "cn", device_platform: "android",
     not_request_sender: 0, is_system_app: 0, sdk_flavor: "china", rom: "OS2.0", rom_version: "BP2A.250605.031.A3",
   };
@@ -1517,7 +1519,7 @@ function registerDevice() {
   if (!numericId(deviceId) || !numericId(installId) || deviceId === "0" || installId === "0") {
     throw failure("红果设备注册未返回设备号", { rejection: true });
   }
-  return { deviceId, installId };
+  return { deviceId, installId, cdid };
 }
 
 function ensureDevice(helper, rejected) {
@@ -1554,6 +1556,7 @@ function ensureDevice(helper, rejected) {
       state.deviceId = registered.deviceId;
       state.installId = registered.installId;
       state.registered = true;
+      state.sdkCdid = registered.cdid || "";
     }
     writeState(state);
   });
@@ -1629,9 +1632,9 @@ function appRequest(method, path, extra, payload, options) {
     if (remainingMs(deadline) <= 0) {
       throw lastError || timeoutError();
     }
-    const address = (path === paths.videoModel || path === paths.videoModelLegacy
+    const address = (options.baseUrl || (path === paths.videoModel || path === paths.videoModelLegacy
       ? playbackBaseUrl
-      : appBaseUrl) + path;
+      : appBaseUrl)) + path;
     const nonce = comment ? host.randomBytes(11) : null;
     let ticket;
     try {
@@ -2397,13 +2400,16 @@ function resolveVideoMedia(task) {
   host.log("hongguo.playback.start " + JSON.stringify({ seriesId, videoId }));
   let nativeError;
   try {
-    return prepareVideoMedia(sdkAppMedia(videoId));
+    return prepareVideoMedia(playerLaneMedia(videoId));
   } catch (error) {
+    if (error.directMessage) throw error;
     nativeError = error;
   }
-  if (nativeError.directMessage) throw nativeError;
-  if (!nativeError.sdkUnavailable) {
-    throw new Error("红果 SDK 取流失败：" + message(nativeError));
+  try {
+    return prepareVideoMedia(sdkAppMedia(videoId));
+  } catch (error) {
+    if (error.directMessage) throw error;
+    nativeError = joinErrors(nativeError, error);
   }
   try {
     return appMedia(videoId);
@@ -2418,6 +2424,290 @@ function resolveVideoMedia(task) {
     host.log("hongguo.playback.failed " + JSON.stringify({ seriesId, videoId, error: message(error) }));
     throw error;
   }
+}
+
+
+// player/v1 车道：成功组合优先 + 持久化缓存（1.0.23 提速），失败再完整矩阵。
+// 移植 hongguonew2 实测能通的组合。
+// 云端 mock 两次复现：default(HONOR/74332) 全车道空 -> video_tab 空 ->
+// vivo-74332 profile + v5 signer + player/v1 + 313B 请求体返回 24KB/1080p。
+const playerLaneMedusa = "WSQEa3FvS6EV";
+const playerLaneProfiles = [
+  { name: "default", userAgent: "com.phoenix.read/73932 (Linux; U; Android 16; zh_CN_#Hans; 25053RT47C; Build/BP2A.250605.031.A3; Cronet/TTNetVersion:04657795 2026-01-23 QuicVersion:c67e9834 2025-09-08)", fields: {} },
+  { name: "vivo-74332", userAgent: "com.phoenix.read/74332 (Linux; U; Android 12; zh_CN_#Hans; PGT-AN10; Build/V417IR;tt-ok/3.12.13.20)",
+    fields: { version_code: "74332", version_name: "7.4.3.32", manifest_version_code: "74332", update_version_code: "74332",
+      channel: "vivo_8662_64", device_type: "PGT-AN10", device_brand: "vivo", os_api: "34", os_version: "12", pv_player: "74332" } },
+  { name: "legacy-71332", userAgent: "com.phoenix.read/71332 (Linux; U; Android 16; zh_CN_#Hans; 25053RT47C; Build/BP2A.250605.031.A3; Cronet/TTNetVersion:04657795 2026-01-23 QuicVersion:c67e9834 2025-09-08)",
+    fields: { version_code: "71332", version_name: "7.1.3.32", manifest_version_code: "71332", update_version_code: "71332", pv_player: "71332" } },
+];
+const playerLaneSigners = ["v5", "v5-stripped", "gorgon"];
+const playerLanes = [
+  { name: "player-main", base: appBaseUrl, path: "/novel/player/multi_video_model/player/v1" },
+  { name: "video-model-flat", base: playbackBaseUrl, path: "/novel/player/video_model/v1/", flat: true },
+  { name: "multi-main", base: appBaseUrl, path: "/novel/player/multi_video_model/v1/" },
+  { name: "multi-alt", base: playbackBaseUrl, path: "/novel/player/multi_video_model/v1/" },
+  { name: "single-main", base: appBaseUrl, path: "/novel/player/video_model/v1/" },
+];
+
+function playerLaneCdid() {
+  let cdid = host.cacheGet("player-lane-cdid");
+  if (cdid === null || cdid === "") {
+    cdid = uuidLike();
+    host.cacheSet("player-lane-cdid", cdid, 0);
+  }
+  return cdid;
+}
+
+function playerLaneQuery(deviceId, installId, profile) {
+  const values = {
+    device_platform: "android", os: "android", ssmix: "a",
+    cdid: playerLaneCdid(), channel: "vivo_8662_64",
+    aid: "8662", app_name: "novelread",
+    version_code: "74332", version_name: "7.4.3.32",
+    manifest_version_code: "74332", update_version_code: "74332",
+    resolution: "1920*1080", dpi: "280",
+    device_type: "PGT-AN10", device_brand: "HONOR",
+    language: "zh", os_api: "31", os_version: "12",
+    ac: "wifi", host_abi: "arm64-v8a",
+    dragon_device_type: "phone", pv_player: "74332",
+    compliance_status: "0", need_personal_recommend: "1",
+    player_so_load: "1", is_android_pad_screen: "0",
+    iid: installId, device_id: deviceId,
+  };
+  return Object.assign(values, profile.fields || {});
+}
+
+
+function playerLaneV5Medusa(queryHash, f13, ts, who, nowMs) {
+  if (playbackV5Process === null) {
+    playbackV5Process = {
+      nonce: host.base64Encode(host.randomBytes(18)).replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/, ""),
+      started: nowMs
+    };
+  }
+  const secToken = playbackV5Process.nonce.length === 25 && playbackV5Process.nonce.startsWith("A")
+    ? playbackV5Process.nonce
+    : "A" + playbackV5Process.nonce.slice(0, 24).padEnd(24, "A");
+  const flags = new Uint8Array([0x44, 0x80, 0, 0, 0, 0, 0, 0]);
+  const started = playbackV5Process.started;
+  const brand = who.device_brand || "HONOR";
+  const deviceInfo = playbackV5Proto([
+    [1, 1], [2, 2], [3, "8662"], [4, who.device_id], [5, secToken], [6, "!noperm!"],
+    [7, -888888], [8, -888888], [9, 3], [10, -888888], [11, "!notset!"],
+    [12, "Asia/Shanghai,8"], [13, "zh_CN"], [14, 4],
+    [16, 0, "float"], [17, 0, "float"], [18, 0, "float"],
+    [19, 0, "float"], [20, 0, "float"], [21, 0, "float"],
+    [22, who.os_version], [23, 41], [24, 36],
+    [25, started], [26, started], [27, started], [28, nowMs],
+    [29, -1], [30, who.device_type], [31, brand], [32, who.device_type],
+    [33, who.device_type], [34, brand], [35, brand], [36, brand],
+    [38, 31]
+  ]);
+  const envLaunch = Math.floor(Math.random() * 21) + 100;
+  const envPid = Math.floor(Math.random() * 2000) + 10001;
+  const envSub13 = playbackV5Proto([[1, ts], [2, -2], [4, 200]]);
+  const env = playbackV5Proto([
+    [1, envLaunch], [2, 247235599], [3, 247235596], [5, 7],
+    [6, "v04.10.03.04-bugfix"], [7, envPid], [8, who.channel],
+    [12, deviceInfo], [13, envSub13], [14, who.version_name]
+  ]);
+  const nested = playbackV5Proto([[1, 305], [2, 4], [3, 694367], [5, 1621072674]]);
+  const message = playbackV5Proto([
+    [1, playbackV5Magic], [2, 5], [3, u32le(host.randomBytes(4), 0)], [4, "8662"],
+    [5, who.device_id], [6, "646637794"], [7, who.version_name], [8, "v04.10.03-ml-android"],
+    [9, 0x040a0300], [10, flags], [12, ts], [13, f13], [14, sliceBytes(queryHash, 0, 6)],
+    [15, nested], [16, secToken], [17, ts], [20, "none"],
+    [21, 312], [23, env],
+    [24, '{"cmr":16777216,"cmr2":16777216,"un_h":11,"vpn":0,"kd":0,"dyn":"","do":1,"tk":true}']
+  ]);
+  const nonce = u32le(host.randomBytes(4), 0);
+  const hash = sm3(concatBytes(playbackV5SignKey, playbackV5Le32(nonce), playbackV5SignKey));
+  const high = (nonce >>> 16) & 255;
+  const seed = playbackV5Le32(~(((high << 11) | (nonce >>> 24)) ^ (high >>> 5) ^ high));
+  const transformed = concatBytes(flags, playbackV5Xmxor(message, hash)).reverse();
+  for (let index = 0; index < transformed.length; index++) {
+    transformed[index] ^= seed[(~index) & 3];
+  }
+  const check = 0x18000001 | ((queryHash[0] & 63) << 14) | ((f13[0] & 63) << 8);
+  const packed = concatBytes([0xca], host.randomBytes(4), playbackV5Le32(check), transformed, [(nonce >>> 16) & 255, (nonce >>> 24) & 255]);
+  const encrypted = playbackV5Carrier(
+    host.md5(sliceBytes(playbackV5SignKey, 0, 16)),
+    host.md5(sliceBytes(playbackV5SignKey, 16, 32)),
+    packed,
+    ts
+  );
+  const prefix = concatBytes(playbackV5Le32(5), playbackV5Magic);
+  const stamp = playbackV5Le32(ts);
+  for (let index = 0; index < prefix.length; index++) {
+    prefix[index] ^= stamp[index & 3];
+  }
+  return host.base64Encode(concatBytes(prefix, [nonce & 255, (nonce >>> 8) & 255, 0, 1], encrypted));
+}
+
+function signPlayerLaneV5(base, values, body, nowMs) {
+  const ts = Math.floor(nowMs / 1000) | 0;
+  const bodyBytes = host.utf8Encode(body);
+  const bodyMd5 = host.md5(bodyBytes);
+  const params = Object.assign({}, values);
+  for (let offset = 0; offset < 1024; offset++) {
+    params._rticket = String(nowMs + offset);
+    const query = encodeQuery(params);
+    const queryHash = sm3(host.utf8Encode(query));
+    if ((playbackV5IV(queryHash, bodyMd5, ts) & 15) !== 12) continue;
+    const who = {};
+    for (const name of ["device_id", "version_name", "os_version", "device_type", "channel"]) {
+      who[name] = queryValue(query, name);
+    }
+    who.device_brand = queryValue(query, "device_brand") || "HONOR";
+    const f13 = playbackV5Hash(queryHash, bodyMd5, ts, false);
+    return { url: base + "?" + query, headers: {
+      "X-Khronos": String(ts), "X-Helios": playbackV5Helios(ts),
+      "X-Medusa": playerLaneV5Medusa(queryHash, f13, ts, who, nowMs),
+      "X-SS-STUB": host.hexEncode(bodyMd5).toUpperCase(),
+      "Content-Type": "application/json; charset=utf-8",
+    } };
+  }
+  throw new Error("无法生成 player 车道 V5 签名");
+}
+
+function playerLaneRequest(lane, profile, signer, deviceId, installId, payload) {
+  const address = lane.base + lane.path;
+  const query = playerLaneQuery(deviceId, installId, profile);
+  const body = JSON.stringify(payload);
+  const now = Date.now();
+  query._rticket = String(now);
+  let requestUrl, headers;
+  if (signer === "v5" || signer === "v5-stripped") {
+    const prepared = signPlayerLaneV5(address, query, body, now);
+    requestUrl = prepared.url;
+    headers = { "User-Agent": profile.userAgent, Accept: "application/json; charset=utf-8,application/x-protobuf" };
+    Object.assign(headers, prepared.headers);
+    if (signer === "v5-stripped") delete headers["X-Helios"];
+  } else {
+    const rawQuery = encodeQuery(query);
+    requestUrl = address + "?" + rawQuery;
+    headers = { "User-Agent": profile.userAgent, Accept: "application/json; charset=utf-8,application/x-protobuf",
+      "X-Xs-From-Web": "0", "Sdk-Version": "2", "X-Medusa": playerLaneMedusa };
+    Object.assign(headers, signPlayer(rawQuery, body, query.aid, query.device_id, now, host.randomBytes(11)));
+  }
+  headers["Content-Type"] = "application/json; charset=utf-8";
+  const ticket = host.reserve({ url: address });
+  const response = host.fetch({ method: "POST", url: requestUrl, headers, body, ticket,
+    limit: responseLimit, timeoutMs: appRequestTimeoutMs, followRedirects: true, anyStatus: true });
+  host.log("hongguo.playerlane.response " + JSON.stringify({ lane: lane.name, profile: profile.name, signer,
+    status: response.status, bodyLength: response.body.length }));
+  if (response.status !== 200 || response.body.length === 0) {
+    throw failure("player 车道空响应（" + lane.name + "/" + profile.name + "/" + signer + "）", { emptyResponse: true });
+  }
+  return parseJson(response.body);
+}
+
+function playerLaneModel(result, videoId, flat) {
+  const entries = nested(result, "data");
+  let data = null;
+  if (flat) {
+    if (isRecord(entries) && entries.video_model !== undefined && entries.video_model !== null) {
+      data = { video_model: entries.video_model };
+    }
+  } else {
+    const root = isRecord(entries["1004"]) ? entries["1004"] : entries;
+    data = nested(root, videoId);
+  }
+  if (isEmptyRecord(data)) return null;
+  let model = isRecord(data.video_model) ? data.video_model : null;
+  if (typeof data.video_model === "string" && data.video_model !== "") {
+    let encoded = data.video_model.trim();
+    if (encoded.charAt(0) !== "{" && encoded.charAt(0) !== "[") {
+      const decoded = decodeBase64Text(encoded);
+      if (decoded !== null && decoded !== "") encoded = decoded;
+    }
+    try { model = parseJson(encoded); } catch (e) { model = undefined; }
+    if (!isRecord(model) && model !== null) throw new Error("红果 App 播放信息格式异常");
+  }
+  if (isEmptyRecord(model) && anyList(data.video_list).length > 0) {
+    model = { video_list: data.video_list, video_duration: data.video_duration, duration: data.duration };
+  }
+  return isEmptyRecord(model) ? null : model;
+}
+
+function playerLaneMedia(videoId) {
+  ensureDevice(false, "");
+  const [deviceId, installId] = deviceOf(currentState(), false);
+  const payloads = [
+    { biz_param: { detail_page_version: 0, device_level: 1, disable_digg_stat: false, disable_video_relate_book: false,
+        need_all_video_definition: true, need_mp4_align: false, use_os_player: false, use_server_dns: false, video_platform: 1024 },
+      mixed_video_id_map: { "1004": [videoId] }, dr_scene: "player" },
+    { biz_param: { detail_page_version: 0, device_level: 3, disable_digg_stat: false,
+        need_all_video_definition: true, need_mp4_align: false, use_os_player: false, use_server_dns: false, video_platform: 1024 },
+      mixed_video_id_map: { "1004": [videoId] } },
+  ];
+  const flatPayload = { video_id: videoId, video_id_type: 0, device_level: 1,
+    need_all_video_definition: true, need_mp4_align: false, use_os_player: false, video_platform: 1024 };
+  const errors = [];
+  const tried = new Set();
+  const laneByName = name => playerLanes.find(lane => lane.name === name) || null;
+  const profileByName = name => playerLaneProfiles.find(profile => profile.name === name) || null;
+  const tryCombo = (lane, profile, signer, payloadIndex) => {
+    if (!lane || !profile || !playerLaneSigners.includes(signer)) return null;
+    const payload = lane.flat ? flatPayload : payloads[payloadIndex === 1 ? 1 : 0];
+    const key = [lane.name, profile.name, signer, lane.flat ? "flat" : String(payloadIndex === 1 ? 1 : 0)].join("#");
+    if (tried.has(key)) return null;
+    tried.add(key);
+    try {
+      const result = playerLaneRequest(lane, profile, signer, deviceId, installId, payload);
+      const model = playerLaneModel(result, videoId, lane.flat === true);
+      if (model === null) throw failure("player 车道未返回该集（" + lane.name + "）", { emptyResponse: true });
+      const media = selectAppMedia(model);
+      // 持久化成功组合，下次优先只试它
+      cacheWrite("player-lane-success", { lane: lane.name, profile: profile.name, signer,
+        payloadIndex: lane.flat ? 0 : (payloadIndex === 1 ? 1 : 0), at: Date.now() }, 7 * 24 * 60 * minuteMs);
+      return media;
+    } catch (error) {
+      errors.push(message(error));
+      return null;
+    }
+  };
+  // 1) 上次成功组合（持久化缓存）
+  const cached = cacheRead("player-lane-success");
+  if (cached && cached.lane) {
+    const media = tryCombo(laneByName(cached.lane), profileByName(cached.profile), cached.signer, cached.payloadIndex);
+    if (media) return media;
+    host.cacheSet("player-lane-success", null, 0);
+  }
+  // 2) 已知成功组合排最前：vivo-74332 + v5 + sinfonlineb player/v1 + payload1
+  const known = tryCombo(playerLanes[0], profileByName("vivo-74332"), "v5", 0);
+  if (known) return known;
+  // 3) 其余 profile 的 quick 组合
+  for (const profile of playerLaneProfiles) {
+    const media = tryCombo(playerLanes[0], profile, "v5", 0);
+    if (media) return media;
+  }
+  // 4) 完整矩阵（去重，已试组合不重复）
+  for (const profile of playerLaneProfiles) {
+    for (let payloadIndex = 0; payloadIndex < payloads.length; payloadIndex++) {
+      for (const lane of playerLanes) {
+        if (lane.flat && payloadIndex !== 0) continue;
+        for (const signer of playerLaneSigners) {
+          const media = tryCombo(lane, profile, signer, payloadIndex);
+          if (media) return media;
+        }
+      }
+    }
+  }
+  // 5) video_tab 两基地（此前每基地还会触发设备注册，慢，放最后）
+  for (const base of [appBaseUrl, playbackBaseUrl]) {
+    try {
+      const result = appRequest("GET", paths.videoTab, {
+        video_id: videoId, video_id_type: "0", device_level: "1", need_all_video_definition: "1",
+        need_mp4_align: "0", use_os_player: "0", video_platform: "1024", source: "0", from_video_id: "",
+      }, null, { baseUrl: base });
+      const root = nested(result, "data");
+      const data = nested(nested(root, "video_model_data"), videoId);
+      const model = isEmptyRecord(data) ? null : playerLaneModel({ data: { "1004": { [videoId]: data } } }, videoId, false);
+      if (model !== null) return selectAppMedia(model);
+    } catch (error) { errors.push(message(error)); }
+  }
+  throw failure("红果 player 车道均未成功：" + errors.slice(-3).join("；"), { emptyResponse: true });
 }
 
 function appMedia(videoId) {
@@ -4272,7 +4562,9 @@ function restoreCatalogState(raw) {
     version: 1, deviceId: raw.deviceId, installId: raw.installId, registered: raw.registered === true,
     helperDeviceId: typeof raw.helperDeviceId === "string" ? raw.helperDeviceId : "",
     helperInstallId: typeof raw.helperInstallId === "string" ? raw.helperInstallId : "",
-    helperRegistered: raw.helperRegistered === true, feeds: {},
+    helperRegistered: raw.helperRegistered === true,
+    sdkCdid: typeof raw.sdkCdid === "string" && raw.sdkCdid.length <= 64 ? raw.sdkCdid : "",
+    feeds: {},
   };
   if (!numericId(state.helperDeviceId) || !numericId(state.helperInstallId)) {
     state.helperDeviceId = newDeviceId();
@@ -4564,6 +4856,8 @@ const sdkTokenPath = "/sdi/get_token";
 const sdkModelPath = "/novel/player/video_model/v1/";
 const sdkSessionTTL = 30 * minuteMs;
 const sdkModelRouteTTL = 5 * minuteMs;
+const sdkDeviceRotations = 2;
+const sdkDeviceRotatePauseMs = 5 * minuteMs;
 const sdkModelRoutes = [
   { id: "sinfonline-single", url: appBaseUrl + sdkModelPath, single: true, platform: 3 },
   { id: "sinfonline-multi", url: appBaseUrl + paths.videoModelLegacy, single: false, platform: 1024 },
@@ -5025,13 +5319,18 @@ function sdkPublicAppMedia(videoId) {
     const profile = sdkPlaybackProfile(readState());
     const cacheKey = "sdk-public-session:" + profile.device_id;
     const session = cacheRead(cacheKey) || { publicProfile: true, sequence: 0 };
-    const media = sdkPlaybackMedia(session, profile, videoId);
-    cacheWrite(cacheKey, session, sdkSessionTTL);
-    return media;
+    try {
+      const media = sdkPlaybackMedia(session, profile, videoId);
+      cacheWrite(cacheKey, session, sdkSessionTTL);
+      return media;
+    } catch (error) {
+      if (error.sdkSessionExpired) host.cacheSet(cacheKey, null, 0);
+      throw error;
+    }
   });
 }
 
-function sdkAppMedia(videoId) {
+function sdkTryAppMedia(videoId) {
   let publicError;
   try {
     return sdkPublicAppMedia(videoId);
@@ -5043,9 +5342,42 @@ function sdkAppMedia(videoId) {
   try {
     return sdkNativeAppMedia(videoId);
   } catch (error) {
-    if (error.directMessage) throw error;
+    if (error.directMessage || error.backoff || error.loginRequired || error.sdkRouteNoRetry) throw error;
     error.message = "兼容签名：" + message(publicError) + "；SDK 会话：" + message(error);
+    error.sdkSessionExpired = Boolean(publicError.sdkSessionExpired && (error.sdkSessionExpired || error.sdkSessionRejected));
     throw error;
+  }
+}
+
+function sdkAppMedia(videoId) {
+  let rotations = 0;
+  for (;;) {
+    const beforeState = readState();
+    const initialDeviceId = beforeState ? deviceOf(beforeState, false)[0] : "";
+    try {
+      return sdkTryAppMedia(videoId);
+    } catch (error) {
+      if (!error.sdkSessionExpired || error.directMessage || error.backoff || error.loginRequired || error.sdkRouteNoRetry) {
+        throw error;
+      }
+      if (rotations >= sdkDeviceRotations) {
+        host.cacheSet("sdk-device-rotate-pause", "1", sdkDeviceRotatePauseMs);
+        throw error;
+      }
+      const afterState = readState();
+      const rejected = initialDeviceId || (afterState ? deviceOf(afterState, false)[0] : "");
+      if (!rejected || host.cacheGet("sdk-device-rotate-pause") !== null) {
+        throw error;
+      }
+      try {
+        host.log("hongguo.sdk.device.rotate");
+        ensureDevice(false, rejected);
+      } catch (rotateError) {
+        error.message = message(error) + "；更换设备未成功：" + message(rotateError);
+        throw error;
+      }
+      rotations++;
+    }
   }
 }
 
